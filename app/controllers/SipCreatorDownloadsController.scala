@@ -123,6 +123,7 @@ class SipCreatorDownloadsController @Inject()(
    */
   private def fetch(s: Source, previous: SourceState): Future[SourceState] = {
     val started = System.nanoTime()
+    val startedAt = Instant.now
     ws.url(s.url)
       .withRequestTimeout(30.seconds)
       .get()
@@ -144,11 +145,15 @@ class SipCreatorDownloadsController @Inject()(
             if (previous.error.isDefined) logger.info(s"SIP-Creator downloads: ${s.url} fetched again after earlier failure (${versions.size} versions, $tookMs ms)")
             SourceState(versions, Some(now), Some(now), None)
           case Left(error) =>
+            // Build on the state as it is now, not as it was when this fetch started:
+            // a concurrent fetch may have succeeded meanwhile, and that newer list wins.
+            val latest = states.getOrElse(s.name, previous)
             logger.warn(
               s"SIP-Creator downloads: fetching ${s.url} failed after $tookMs ms: $error; " +
-              s"serving ${previous.versions.size} cached versions from ${previous.lastSuccess.getOrElse("never")}"
+              s"serving ${latest.versions.size} cached versions from ${latest.lastSuccess.getOrElse("never")}"
             )
-            previous.copy(lastAttempt = Some(now), error = Some(error))
+            if (latest.lastSuccess.exists(_.isAfter(startedAt))) latest
+            else latest.copy(lastAttempt = Some(now), error = Some(error))
         }
         states.put(s.name, next)
         next
