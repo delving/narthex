@@ -13,11 +13,12 @@
 
         <!-- Error message -->
         <div ng-if="error" class="alert alert-danger">
-            <i class="fa fa-exclamation-circle"></i> {{ error }}
+            <i class="fa fa-exclamation-circle"></i> {{ error }}.
+            Download directly from <a ng-href="{{ fallbackUrl }}" target="_blank">{{ fallbackUrl }}</a>.
         </div>
 
-        <!-- Content (when loaded) -->
-        <div ng-if="!loading && !error">
+        <!-- Content (when loaded; shown after an error too, so Refresh stays reachable) -->
+        <div ng-if="!loading">
             <!-- Tabs for Releases / Snapshots with Refresh button -->
             <div class="clearfix" style="margin-bottom: 15px;">
                 <ul class="nav nav-tabs pull-left" role="tablist" style="border-bottom: none;">
@@ -43,8 +44,11 @@
             <div class="tab-content" style="margin-top: 15px;">
                 <!-- Releases Tab -->
                 <div role="tabpanel" class="tab-pane" ng-class="{active: activeTab === 'releases'}">
-                    <div ng-if="releases.length === 0" class="alert alert-info">
-                        <i class="fa fa-info-circle"></i> No releases available yet.
+                    <div ng-if="sourceProblem('releases')" class="alert alert-warning">
+                        <i class="fa fa-exclamation-triangle"></i>
+                        Could not fetch the release list from the download server<span ng-if="sources.releases.error"> ({{ sources.releases.error }})</span>.
+                        <span ng-if="releases.length">Showing the list fetched {{ sources.releases.lastSuccess | date:'yyyy-MM-dd HH:mm' }}.</span>
+                        Download directly from <a ng-href="{{ fallbackUrl }}" target="_blank">{{ fallbackUrl }}</a>, or try Refresh.
                     </div>
 
                     <div ng-repeat="version in releases" class="version-group" style="margin-bottom: 10px;">
@@ -94,8 +98,11 @@
                         <strong>Note:</strong> Snapshots are development builds and may be unstable. Use releases for production.
                     </div>
 
-                    <div ng-if="snapshots.length === 0" class="alert alert-info">
-                        <i class="fa fa-info-circle"></i> No snapshots available yet.
+                    <div ng-if="sourceProblem('snapshots')" class="alert alert-warning">
+                        <i class="fa fa-exclamation-triangle"></i>
+                        Could not fetch the snapshot list from the download server<span ng-if="sources.snapshots.error"> ({{ sources.snapshots.error }})</span>.
+                        <span ng-if="snapshots.length">Showing the list fetched {{ sources.snapshots.lastSuccess | date:'yyyy-MM-dd HH:mm' }}.</span>
+                        Download directly from <a ng-href="{{ fallbackUrl }}" target="_blank">{{ fallbackUrl }}</a>, or try Refresh.
                     </div>
 
                     <div ng-repeat="version in snapshots" class="version-group" style="margin-bottom: 10px;">
