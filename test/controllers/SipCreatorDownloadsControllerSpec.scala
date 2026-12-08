@@ -5,6 +5,7 @@ import org.scalatest.BeforeAndAfterAll
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 import play.api.libs.json.JsValue
+import play.api.mvc.Result
 import play.api.mvc.Results._
 import play.api.test.FakeRequest
 import play.api.test.Helpers._
@@ -63,6 +64,30 @@ class SipCreatorDownloadsControllerSpec extends AnyWordSpec with Matchers with M
       status = 200
       val third = get(c, refresh = true)
       (third \ "sources" \ "releases" \ "ok").as[Boolean] shouldBe true
+    }
+
+    "not let a slow failed fetch overwrite a newer good one" in {
+      // The first releases fetch hangs until `slow` completes, then fails; later ones answer 200.
+      val slow = scala.concurrent.Promise[Result]()
+      val calls = new java.util.concurrent.atomic.AtomicInteger(0)
+      val ws = MockWS {
+        case ("GET", url) if url.endsWith("/releases/") =>
+          Action.async { if (calls.incrementAndGet() == 1) slow.future else scala.concurrent.Future.successful(Ok(releasesHtml)) }
+        case ("GET", url) if url.endsWith("/snapshots/") =>
+          Action(Ok(snapshotsHtml))
+      }
+      val c = new SipCreatorDownloadsController(ws)
+      c.setControllerComponents(stubControllerComponents())
+
+      val hanging = c.getDownloads(true).apply(FakeRequest())
+      while (calls.get() < 1) Thread.sleep(10)
+      get(c, refresh = true) // the newer fetch succeeds
+      slow.success(Status(503)("down"))
+      contentAsJson(hanging)
+
+      val after = get(c, refresh = false)
+      (after \ "releases").as[Seq[JsValue]] should have size 1
+      (after \ "sources" \ "releases" \ "ok").as[Boolean] shouldBe true
     }
 
     "report a failure instead of an empty list when nothing was ever fetched" in {
