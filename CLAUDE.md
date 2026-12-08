@@ -104,9 +104,10 @@ Tests use ScalaTest with Play Framework support. Mock external services using Mo
 - you need to use `make compile` to compile narthex
 
 ## Version Management
-When bumping the version, **update both files**:
+When bumping the version, use `make bump-version` (it commits and tags), or by hand **update all three files**:
 1. `version.sbt` - Canonical version for Scala/Play
 2. `app/assets/javascripts/main.js` - Update `urlArgs: "v=X.X.X.X"` for JavaScript cache-busting
+3. `app/assets/javascripts/datasetList/main.js` - Update the `?v=X.X.X.X` on each `templateUrl`, or browsers keep a cached copy of a changed template
 
 The `main.js` version must be a static string (not a variable) due to RequireJS r.js optimizer limitations. The optimizer parses the config and cannot evaluate dynamic expressions.
 - use `make complile` for building. otherwise you get java build errors

@@ -2745,6 +2745,9 @@ define(["angular"], function () {
     var SipCreatorDownloadsCtrl = function ($scope, $http) {
         $scope.releases = [];
         $scope.snapshots = [];
+        $scope.sources = {};
+        // Also used when the API call itself fails, so the user always has a way to download.
+        $scope.fallbackUrl = 'https://download.delving.io/build/sip-creator/';
         $scope.loading = true;
         $scope.error = null;
         $scope.activeTab = 'releases';
@@ -2763,6 +2766,10 @@ define(["angular"], function () {
                 function(response) {
                     $scope.releases = response.data.releases || [];
                     $scope.snapshots = response.data.snapshots || [];
+                    $scope.sources = response.data.sources || {};
+                    if (response.data.fallbackUrl) {
+                        $scope.fallbackUrl = response.data.fallbackUrl;
+                    }
 
                     // Auto-expand first version in each list
                     if ($scope.releases.length > 0) {
@@ -2775,7 +2782,8 @@ define(["angular"], function () {
                     $scope.loading = false;
                 },
                 function(error) {
-                    $scope.error = "Failed to load downloads: " + (error.statusText || "Unknown error");
+                    $scope.error = "Failed to load downloads: " + (error.statusText || ("HTTP " + error.status));
+                    $scope.sources = {};
                     $scope.loading = false;
                 }
             );
@@ -2783,6 +2791,15 @@ define(["angular"], function () {
 
         $scope.refresh = function() {
             $scope.loadDownloads(true);
+        };
+
+        /**
+         * True when a source's list is missing, empty or came from an earlier fetch
+         * because the last one failed: the page then says so and links the download server.
+         */
+        $scope.sourceProblem = function(name) {
+            var source = $scope.sources[name];
+            return !$scope.loading && !$scope.error && (!source || !source.ok || $scope[name].length === 0);
         };
 
         $scope.setTab = function(tab) {

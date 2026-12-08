@@ -16,87 +16,142 @@
 
 package controllers
 
+import java.time.Instant
 import javax.inject._
+import scala.collection.concurrent.TrieMap
 import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration._
 import scala.util.matching.Regex
 import play.api.mvc._
 import play.api.libs.json._
 import play.api.libs.ws.WSClient
-import play.api.cache.AsyncCacheApi
 import play.api.Logging
 
 /**
- * Controller for SIP Creator downloads page.
- * Fetches and parses directory listings from download.delving.io
+ * Controller for the SIP Creator downloads page.
+ *
+ * Fetches and parses the nginx directory listings of releases and snapshots on
+ * download.delving.io. Each listing is kept in memory per source and served
+ * stale-while-error: a failed or empty fetch never replaces the last good list,
+ * it only records the error. The response tells the page, per source, whether
+ * the last fetch failed, why, and when the list shown was fetched, so the page
+ * can point the user at the download server directly instead of showing an
+ * empty list without explanation.
  */
 @Singleton
 class SipCreatorDownloadsController @Inject()(
-  ws: WSClient,
-  cache: AsyncCacheApi
+  ws: WSClient
 )(implicit ec: ExecutionContext) extends InjectedController with Logging {
 
   private val BaseUrl = "https://download.delving.io/build/sip-creator"
-  private val ReleasesUrl = s"$BaseUrl/releases/"
-  private val SnapshotsUrl = s"$BaseUrl/snapshots/"
-  private val CacheKey = "sip-creator-downloads"
-  private val CacheDuration = 1.hour
+  private val FallbackUrl = s"$BaseUrl/"
+  /** How long a good listing is served before it is fetched again. */
+  private val FreshFor = 1.hour
+  /** How long after a failed fetch the next request may try again (a manual refresh always does). */
+  private val RetryAfterError = 1.minute
 
   // JSON format for download file info
   case class DownloadFile(os: String, arch: String, ext: String, url: String, filename: String)
   case class VersionInfo(version: String, date: Option[String], files: Seq[DownloadFile])
-  case class DownloadsResponse(releases: Seq[VersionInfo], snapshots: Seq[VersionInfo])
 
   implicit val downloadFileWrites: Writes[DownloadFile] = Json.writes[DownloadFile]
   implicit val versionInfoWrites: Writes[VersionInfo] = Json.writes[VersionInfo]
-  implicit val downloadsResponseWrites: Writes[DownloadsResponse] = Json.writes[DownloadsResponse]
+
+  /** One directory listing on the download server: "releases" or "snapshots". */
+  private case class Source(name: String, url: String, isSnapshot: Boolean)
+
+  private val Sources = Seq(
+    Source("releases", s"$BaseUrl/releases/", isSnapshot = false),
+    Source("snapshots", s"$BaseUrl/snapshots/", isSnapshot = true)
+  )
 
   /**
-   * Get SIP Creator downloads list (releases and snapshots)
-   * Uses caching to avoid hitting the server on every request
+   * What we know about one source: the last good list and when it was fetched,
+   * plus the error of the last attempt if that attempt failed.
+   */
+  private case class SourceState(
+    versions: Seq[VersionInfo] = Seq.empty,
+    lastSuccess: Option[Instant] = None,
+    lastAttempt: Option[Instant] = None,
+    error: Option[String] = None
+  )
+
+  // ponytail: in-memory per node, lost on restart; concurrent requests may fetch twice, last write wins
+  private val states = TrieMap.empty[String, SourceState]
+
+  /**
+   * Get the SIP Creator downloads list (releases and snapshots).
+   *
+   * Serves each source from memory while it is fresh; otherwise fetches it.
+   * `refresh=true` fetches both sources now, which is how the page's Refresh
+   * button recovers from a failed fetch.
+   *
+   * Response: `releases`, `snapshots` (as before), `sources.<name>` with `ok`,
+   * `error`, `lastSuccess` and `url`, and `fallbackUrl`.
    */
   def getDownloads(refresh: Boolean = false) = Action.async { _ =>
-    if (refresh) {
-      cache.remove(CacheKey).flatMap(_ => fetchAndCacheDownloads())
-    } else {
-      cache.getOrElseUpdate(CacheKey, CacheDuration)(fetchDownloadsData()).map { response =>
-        Ok(Json.toJson(response))
-      }
+    Future.sequence(Sources.map(s => current(s, refresh))).map { results =>
+      val byName = results.map { case (s, st) => s.name -> st }.toMap
+      Ok(Json.obj(
+        "releases" -> byName("releases").versions,
+        "snapshots" -> byName("snapshots").versions,
+        "sources" -> JsObject(results.map { case (s, st) =>
+          s.name -> Json.obj(
+            "ok" -> st.error.isEmpty,
+            "error" -> st.error,
+            "lastSuccess" -> st.lastSuccess,
+            "url" -> s.url
+          )
+        }),
+        "fallbackUrl" -> FallbackUrl
+      ))
     }
   }
 
-  private def fetchAndCacheDownloads(): Future[Result] = {
-    fetchDownloadsData().map { response =>
-      Ok(Json.toJson(response))
-    }
+  /** The state of a source, fetching it first when it is due or a refresh was asked. */
+  private def current(s: Source, refresh: Boolean): Future[(Source, SourceState)] = {
+    val st = states.getOrElse(s.name, SourceState())
+    val wait = if (st.error.isEmpty) FreshFor else RetryAfterError
+    val due = refresh || st.lastAttempt.forall(_.isBefore(Instant.now.minusMillis(wait.toMillis)))
+    if (due) fetch(s, st).map(s -> _) else Future.successful(s -> st)
   }
 
-  private def fetchDownloadsData(): Future[DownloadsResponse] = {
-    val releasesFuture = fetchDirectoryListing(ReleasesUrl, isSnapshot = false)
-    val snapshotsFuture = fetchDirectoryListing(SnapshotsUrl, isSnapshot = true)
-
-    for {
-      releases <- releasesFuture
-      snapshots <- snapshotsFuture
-    } yield DownloadsResponse(releases, snapshots)
-  }
-
-  private def fetchDirectoryListing(url: String, isSnapshot: Boolean): Future[Seq[VersionInfo]] = {
-    ws.url(url)
+  /**
+   * Fetch and parse one listing. A non-200, an exception (including the 30 s
+   * timeout) or a listing that parses to no versions counts as a failure: the
+   * previous list is kept and the error recorded and logged.
+   */
+  private def fetch(s: Source, previous: SourceState): Future[SourceState] = {
+    val started = System.nanoTime()
+    ws.url(s.url)
       .withRequestTimeout(30.seconds)
       .get()
       .map { response =>
-        if (response.status == 200) {
-          parseDirectoryListing(response.body, url, isSnapshot)
+        if (response.status != 200) {
+          Left(s"HTTP ${response.status}")
         } else {
-          logger.warn(s"Failed to fetch $url: ${response.status}")
-          Seq.empty
+          val versions = parseDirectoryListing(response.body, s.url, s.isSnapshot)
+          if (versions.isEmpty) Left(s"listing of ${response.body.length} bytes contained no SIP-Creator files")
+          else Right(versions)
         }
       }
-      .recover {
-        case e: Exception =>
-          logger.error(s"Error fetching $url", e)
-          Seq.empty
+      .recover { case e: Exception => Left(s"${e.getClass.getSimpleName}: ${e.getMessage}") }
+      .map { result =>
+        val now = Instant.now
+        val tookMs = (System.nanoTime() - started) / 1000000
+        val next = result match {
+          case Right(versions) =>
+            if (previous.error.isDefined) logger.info(s"SIP-Creator downloads: ${s.url} fetched again after earlier failure (${versions.size} versions, $tookMs ms)")
+            SourceState(versions, Some(now), Some(now), None)
+          case Left(error) =>
+            logger.warn(
+              s"SIP-Creator downloads: fetching ${s.url} failed after $tookMs ms: $error; " +
+              s"serving ${previous.versions.size} cached versions from ${previous.lastSuccess.getOrElse("never")}"
+            )
+            previous.copy(lastAttempt = Some(now), error = Some(error))
+        }
+        states.put(s.name, next)
+        next
       }
   }
 
